@@ -4,11 +4,7 @@ import logging
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from langchain.agents.middleware import AgentMiddleware, hook_config
-from langchain.agents.middleware.types import AgentState, ContextT, ResponseT
 from langchain_core.messages import AIMessage, HumanMessage
-from langgraph.runtime import Runtime
-from typing_extensions import override
 
 GuardianLabel = Literal["安全", "危险"]
 
@@ -54,9 +50,8 @@ def _stringify_message_content(content: Any) -> str:
     return str(content or "")
 
 
-def last_user_text_from_agent_state(state: AgentState[Any]) -> str:
-    """从 agent state 中取最后一条用户消息文本（用于 before_agent 安全检查）。"""
-    messages = state.get("messages") or []
+def last_user_text_from_messages(messages: list) -> str:
+    """从消息列表中取最后一条用户消息文本。"""
     for m in reversed(messages):
         if isinstance(m, HumanMessage):
             return _stringify_message_content(m.content).strip()
@@ -65,50 +60,36 @@ def last_user_text_from_agent_state(state: AgentState[Any]) -> str:
     return ""
 
 
-class GuardianMiddleware(AgentMiddleware[AgentState[ResponseT], ContextT, ResponseT]):
-    """LangChain AgentMiddleware：在 agent 图入口处（before_agent）做安全分类。"""
+def guardian_node(state: dict[str, Any]) -> dict[str, Any]:
+    """LangGraph StateGraph 节点：在 agent 入口处做安全分类。
 
-    def __init__(self) -> None:
-        super().__init__()
+    返回 {"guardian_blocked": True/False}，供条件边路由使用。
+    若被拦截，同时追加一条 AIMessage 作为阻断回复。
+    """
+    from config import get_settings
 
-    @hook_config(can_jump_to=["end"])
-    @override
-    def before_agent(
-        self,
-        state: AgentState[ResponseT],
-        runtime: Runtime[ContextT],
-    ) -> dict[str, Any] | None:
-        from config import get_settings
+    if not get_settings().guardian_enabled:
+        return {"guardian_blocked": False}
 
-        if not get_settings().guardian_enabled:
-            return None
-
-        user_text = last_user_text_from_agent_state(state)
-        result = evaluate_guardian_input(user_text)
-        if result.is_blocked:
-            logger.info(
-                "Guardian blocked in before_agent: reason=%s label=%s",
-                result.reason_code,
-                result.label,
-            )
-            return {
-                "jump_to": "end",
-                "messages": [AIMessage(content=result.block_message)],
-            }
-        return None
-
-    @hook_config(can_jump_to=["end"])
-    @override
-    async def abefore_agent(
-        self,
-        state: AgentState[ResponseT],
-        runtime: Runtime[ContextT],
-    ) -> dict[str, Any] | None:
-        return self.before_agent(state, runtime)
+    messages = state.get("messages") or []
+    user_text = last_user_text_from_messages(messages)
+    result = evaluate_guardian_input(user_text)
+    if result.is_blocked:
+        logger.info(
+            "Guardian blocked: reason=%s label=%s",
+            result.reason_code,
+            result.label,
+        )
+        return {
+            "guardian_blocked": True,
+            "messages": [AIMessage(content=result.block_message)],
+        }
+    return {"guardian_blocked": False}
 
 
-def build_guardian_middleware() -> GuardianMiddleware:
-    return GuardianMiddleware()
+def build_guardian_middleware() -> None:
+    """兼容旧接口，不再需要。返回 None。"""
+    return None
 
 
 def parse_guardian_label(text: str) -> GuardianLabel:

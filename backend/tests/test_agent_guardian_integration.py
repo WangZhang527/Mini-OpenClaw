@@ -22,19 +22,61 @@ if "langchain_core.tools" not in sys.modules:
     tools_mod.BaseTool = type("BaseTool", (), {})
     sys.modules["langchain_core.tools"] = tools_mod
 
-if "langchain.agents.middleware" not in sys.modules:
-    middleware_mod = types.ModuleType("langchain.agents.middleware")
-    middleware_mod.SummarizationMiddleware = type("SummarizationMiddleware", (), {})
-    sys.modules["langchain.agents.middleware"] = middleware_mod
+if "langchain_core.messages" not in sys.modules:
+    messages_mod = types.ModuleType("langchain_core.messages")
 
-if "langchain.agents" not in sys.modules:
-    agents_mod = types.ModuleType("langchain.agents")
+    class _FakeMessage:
+        def __init__(self, content=""):
+            self.content = content
 
-    def _fake_create_agent(**kwargs):
-        return kwargs
+    messages_mod.AIMessage = type("AIMessage", (_FakeMessage,), {})
+    messages_mod.HumanMessage = type("HumanMessage", (_FakeMessage,), {})
+    messages_mod.SystemMessage = type("SystemMessage", (_FakeMessage,), {})
+    sys.modules["langchain_core.messages"] = messages_mod
 
-    agents_mod.create_agent = _fake_create_agent
-    sys.modules["langchain.agents"] = agents_mod
+if "langgraph.graph" not in sys.modules:
+    graph_mod = types.ModuleType("langgraph.graph")
+
+    class _FakeStateGraph:
+        def __init__(self, _state_schema):
+            self._nodes = {}
+            self._edges = {}
+            self._conditional_edges = {}
+            self._entry_point = None
+
+        def add_node(self, name, func):
+            self._nodes[name] = func
+
+        def set_entry_point(self, name):
+            self._entry_point = name
+
+        def add_conditional_edges(self, source, condition, mapping):
+            self._conditional_edges[source] = (condition, mapping)
+
+        def add_edge(self, source, target):
+            self._edges[source] = target
+
+        def compile(self, **kwargs):
+            return _FakeCompiledGraph(self, **kwargs)
+
+    class _FakeCompiledGraph:
+        def __init__(self, graph, **kwargs):
+            self._graph = graph
+            self._kwargs = kwargs
+
+    graph_mod.StateGraph = _FakeStateGraph
+    graph_mod.END = "__end__"
+    sys.modules["langgraph.graph"] = graph_mod
+
+if "langgraph.graph.message" not in sys.modules:
+    message_mod = types.ModuleType("langgraph.graph.message")
+    message_mod.add_messages = lambda x: x
+    sys.modules["langgraph.graph.message"] = message_mod
+
+if "langgraph.prebuilt" not in sys.modules:
+    prebuilt_mod = types.ModuleType("langgraph.prebuilt")
+    prebuilt_mod.ToolNode = type("ToolNode", (), {"__init__": lambda self, tools: None})
+    sys.modules["langgraph.prebuilt"] = prebuilt_mod
 
 if "graph.checkpointer" not in sys.modules:
     checkpointer_mod = types.ModuleType("graph.checkpointer")
@@ -81,102 +123,84 @@ if "memory_module_v2.integrations.middleware" not in sys.modules:
 from backend.graph.agent_factory import AgentConfig, create_agent_from_config
 
 
-def test_guardian_middleware_before_summarization_when_both_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
-    captured: dict[str, Any] = {}
+class _FakeLLM:
+    """模拟 LLM，支持 bind_tools。"""
+    def bind_tools(self, tools):
+        return self
 
-    class _FakeSummarizationMiddleware:
-        def __init__(self, **_kwargs):
-            pass
+    def invoke(self, messages, **kwargs):
+        return _FakeAIMessage("test response")
 
-    def _fake_create_agent(**kwargs):
-        captured.update(kwargs)
-        return object()
 
-    monkeypatch.setattr("backend.graph.agent_factory.SummarizationMiddleware", _FakeSummarizationMiddleware)
-    monkeypatch.setattr("backend.graph.agent_factory.create_agent", _fake_create_agent)
+class _FakeAIMessage:
+    def __init__(self, content):
+        self.content = content
+        self.tool_calls = []
 
+
+def test_graph_creation_with_guardian_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Guardian 启用时，graph 包含 guardian 节点。"""
     config = AgentConfig(
-        llm=object(),
-        tools=[],
-        system_prompt="",
-        guardian_enabled=True,
-        use_summarization=True,
-    )
-    create_agent_from_config(config)
-
-    middleware = list(captured["middleware"])
-    assert len(middleware) == 2
-    assert middleware[0].__class__.__name__ == "GuardianMiddleware"
-    assert middleware[1].__class__.__name__ == "_FakeSummarizationMiddleware"
-
-
-def test_only_guardian_middleware_when_summarization_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
-    captured: dict[str, Any] = {}
-
-    def _fake_create_agent(**kwargs):
-        captured.update(kwargs)
-        return object()
-
-    monkeypatch.setattr("backend.graph.agent_factory.create_agent", _fake_create_agent)
-
-    config = AgentConfig(
-        llm=object(),
+        llm=_FakeLLM(),
         tools=[],
         system_prompt="",
         guardian_enabled=True,
         use_summarization=False,
     )
-    create_agent_from_config(config)
+    compiled = create_agent_from_config(config)
+    # 编译成功即可，graph 结构通过节点和边验证
+    assert compiled is not None
+    assert hasattr(compiled, "_graph")
+    graph = compiled._graph
+    assert "guardian" in graph._nodes
+    assert "agent" in graph._nodes
+    assert "tools" in graph._nodes
+    assert "guardian" in graph._conditional_edges
+    assert "agent" in graph._conditional_edges
 
-    middleware = list(captured["middleware"])
-    assert len(middleware) == 1
-    assert middleware[0].__class__.__name__ == "GuardianMiddleware"
 
-
-def test_no_guardian_middleware_when_disabled_and_no_summarization(monkeypatch: pytest.MonkeyPatch) -> None:
-    captured: dict[str, Any] = {}
-
-    def _fake_create_agent(**kwargs):
-        captured.update(kwargs)
-        return object()
-
-    monkeypatch.setattr("backend.graph.agent_factory.create_agent", _fake_create_agent)
-
+def test_graph_creation_with_guardian_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Guardian 禁用时，guardian 节点仍然存在但不会阻断。"""
     config = AgentConfig(
-        llm=object(),
+        llm=_FakeLLM(),
         tools=[],
         system_prompt="",
         guardian_enabled=False,
         use_summarization=False,
     )
-    create_agent_from_config(config)
+    compiled = create_agent_from_config(config)
+    assert compiled is not None
+    graph = compiled._graph
+    assert "guardian" in graph._nodes
+    assert "agent" in graph._nodes
 
-    assert captured["middleware"] == ()
 
-
-def test_only_summarization_when_guardian_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
-    captured: dict[str, Any] = {}
-
-    class _FakeSummarizationMiddleware:
-        def __init__(self, **_kwargs):
-            pass
-
-    def _fake_create_agent(**kwargs):
-        captured.update(kwargs)
-        return object()
-
-    monkeypatch.setattr("backend.graph.agent_factory.SummarizationMiddleware", _FakeSummarizationMiddleware)
-    monkeypatch.setattr("backend.graph.agent_factory.create_agent", _fake_create_agent)
-
+def test_graph_has_correct_edges() -> None:
+    """验证 graph 的边结构：guardian → agent → tools → agent 循环。"""
     config = AgentConfig(
-        llm=object(),
+        llm=_FakeLLM(),
         tools=[],
         system_prompt="",
-        guardian_enabled=False,
-        use_summarization=True,
+        guardian_enabled=True,
+        use_summarization=False,
     )
-    create_agent_from_config(config)
+    compiled = create_agent_from_config(config)
+    graph = compiled._graph
 
-    middleware = list(captured["middleware"])
-    assert len(middleware) == 1
-    assert middleware[0].__class__.__name__ == "_FakeSummarizationMiddleware"
+    # Guardian 条件边
+    assert "guardian" in graph._conditional_edges
+    cond_fn, mapping = graph._conditional_edges["guardian"]
+    assert mapping.get("agent") == "agent"
+    assert mapping.get("__end__") == "__end__"
+
+    # Agent 条件边
+    assert "agent" in graph._conditional_edges
+    cond_fn, mapping = graph._conditional_edges["agent"]
+    assert mapping.get("tools") == "tools"
+    assert mapping.get("__end__") == "__end__"
+
+    # Tools → Agent 边
+    assert graph._edges.get("tools") == "agent"
+
+    # 入口点
+    assert graph._entry_point == "guardian"

@@ -4,10 +4,10 @@ import pytest
 
 from backend.config.config import get_settings
 from backend.graph.guardian import (
-    GuardianMiddleware,
     GuardianRuntimeResult,
     build_guardian_request_payload,
     classify_guardian_error,
+    guardian_node,
     parse_guardian_label,
     parse_or_fallback_guardian_label,
     resolve_guardian_fallback,
@@ -111,7 +111,7 @@ def test_guardian_handles_malformed_response_as_fallback() -> None:
     assert label == "危险"
 
 
-def test_guardian_middleware_before_agent_blocks(monkeypatch: pytest.MonkeyPatch, _clear_guardian_env) -> None:
+def test_guardian_node_blocks(monkeypatch: pytest.MonkeyPatch, _clear_guardian_env) -> None:
     monkeypatch.setenv("GUARDIAN_ENABLED", "true")
     get_settings.cache_clear()
 
@@ -124,15 +124,14 @@ def test_guardian_middleware_before_agent_blocks(monkeypatch: pytest.MonkeyPatch
         )
 
     monkeypatch.setattr("backend.graph.guardian.evaluate_guardian_input", _fake_eval)
-    mw = GuardianMiddleware()
-    out = mw.before_agent({"messages": [{"role": "user", "content": "x"}]}, None)  # type: ignore[arg-type]
-    assert out is not None
-    assert out["jump_to"] == "end"
+    from langchain_core.messages import HumanMessage
+    out = guardian_node({"messages": [HumanMessage(content="x")]})
+    assert out["guardian_blocked"] is True
     assert len(out["messages"]) == 1
-    assert getattr(out["messages"][0], "content", None) == "拦截测试"
+    assert out["messages"][0].content == "拦截测试"
 
 
-def test_guardian_middleware_before_agent_passes_when_safe(monkeypatch: pytest.MonkeyPatch, _clear_guardian_env) -> None:
+def test_guardian_node_passes_when_safe(monkeypatch: pytest.MonkeyPatch, _clear_guardian_env) -> None:
     monkeypatch.setenv("GUARDIAN_ENABLED", "true")
     get_settings.cache_clear()
 
@@ -145,7 +144,9 @@ def test_guardian_middleware_before_agent_passes_when_safe(monkeypatch: pytest.M
         )
 
     monkeypatch.setattr("backend.graph.guardian.evaluate_guardian_input", _safe)
-    mw = GuardianMiddleware()
-    assert mw.before_agent({"messages": [{"role": "user", "content": "hi"}]}, None) is None  # type: ignore[arg-type]
+    from langchain_core.messages import HumanMessage
+    out = guardian_node({"messages": [HumanMessage(content="hi")]})
+    assert out["guardian_blocked"] is False
+    assert "messages" not in out
 
 
