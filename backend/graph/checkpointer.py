@@ -26,11 +26,11 @@ def _postgres_dsn() -> str:
     dsn = os.getenv("POSTGRES_DSN", "").strip()
     if dsn:
         return dsn
-    host = os.getenv("POSTGRES_HOST", "localhost")
+    host = os.getenv("POSTGRES_HOST", "121.48.161.62")
     port = os.getenv("POSTGRES_PORT", "5432")
-    user = os.getenv("POSTGRES_USER", "postgres")
-    password = os.getenv("POSTGRES_PASSWORD", "postgres")
-    db = os.getenv("POSTGRES_DB", "postgres")
+    user = os.getenv("POSTGRES_USER", "vce")
+    password = os.getenv("POSTGRES_PASSWORD", "1234")
+    db = os.getenv("POSTGRES_DB", "memory_v2")
     return f"postgresql://{user}:{password}@{host}:{port}/{db}"
 
 
